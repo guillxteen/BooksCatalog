@@ -10,6 +10,11 @@ const elements = {
 };
 
 const state = { books: [], authors: [], toastTimer: null };
+let savingBook = false;
+let savingAuthor = false;
+let originalReadStatus = false;
+let booksRequestId = 0;
+let booksController = null;
 const reportUrl = `${window.location.protocol}//${window.location.hostname}:8001/api/report`;
 
 async function api(url, options = {}) {
@@ -126,15 +131,44 @@ function renderBooks() {
     </article>`).join('');
 }
 
+function invalidateBooksRequest() {
+  booksRequestId += 1;
+  booksController?.abort();
+}
+
 async function loadBooks() {
+  invalidateBooksRequest();
+  const requestId = booksRequestId;
+  const controller = new AbortController();
+  booksController = controller;
   elements.books.setAttribute('aria-busy', 'true');
   elements.books.innerHTML = '<div class="loading-state">Загрузка каталога…</div>';
   const params = new URLSearchParams();
   if ($('#search').value.trim()) params.set('search', $('#search').value.trim());
   if ($('#year-filter').value) params.set('year', $('#year-filter').value);
   if ($('#status-filter').value) params.set('is_read', $('#status-filter').value);
-  state.books = await api(`/api/books?${params.toString()}`);
-  renderBooks();
+  try {
+    const books = await api(`/api/books?${params.toString()}`, { signal: controller.signal });
+    if (requestId !== booksRequestId) return;
+    state.books = books;
+    renderBooks();
+  } catch (error) {
+    if (requestId !== booksRequestId || error.name === 'AbortError') return;
+    state.books = [];
+    elements.resultCount.textContent = '';
+    elements.books.innerHTML = `
+      <div class="empty-state">
+        <h3>Не удалось загрузить книги</h3>
+        <p>${escapeHtml(error.message)}</p>
+        <button class="button button-secondary" type="button" data-retry>Повторить</button>
+      </div>`;
+    showToast(error.message, 'error');
+  } finally {
+    if (requestId === booksRequestId) {
+      elements.books.setAttribute('aria-busy', 'false');
+      booksController = null;
+    }
+  }
 }
 
 async function loadReport(showSuccess = false) {
@@ -158,12 +192,14 @@ function resetAuthorForm() {
 }
 
 function openAuthorsCatalog() {
+  if (savingAuthor) return;
   resetAuthorForm();
   elements.authorsDialog.showModal();
   setTimeout(() => $('#author-name').focus(), 0);
 }
 
 function openBookForm(book = null) {
+  if (savingBook) return;
   if (!state.authors.length) {
     showToast('Сначала добавьте автора', 'error');
     openAuthorsCatalog();
@@ -171,6 +207,7 @@ function openBookForm(book = null) {
   }
 
   $('#book-form').reset();
+  originalReadStatus = book?.is_read ?? false;
   $('#book-id').value = book?.id ?? '';
   $('#book-form-title').textContent = book ? 'Изменение книги' : 'Новая книга';
   renderAuthorOptions(book?.authors.map(author => author.id) || []);
@@ -197,6 +234,7 @@ function openBookDetails(book) {
 
 $('#book-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if (savingBook) return;
   const id = $('#book-id').value;
   const authorIds = [...document.querySelectorAll('input[name="author"]:checked')].map(input => Number(input.value));
   if (!authorIds.length) {
@@ -208,10 +246,16 @@ $('#book-form').addEventListener('submit', async event => {
     title: $('#title').value,
     publication_year: Number($('#publication-year').value),
     description: $('#description').value,
-    is_read: $('#is-read').checked,
     author_ids: authorIds,
   };
+  // Не отправляем старый статус, если пользователь не менял его в этой форме.
+  if (!id || $('#is-read').checked !== originalReadStatus) {
+    payload.is_read = $('#is-read').checked;
+  }
 
+  savingBook = true;
+  const submitButton = event.target.querySelector('[type="submit"]');
+  submitButton.disabled = true;
   try {
     await api(id ? `/api/books/${id}` : '/api/books', {
       method: id ? 'PUT' : 'POST',
@@ -222,26 +266,38 @@ $('#book-form').addEventListener('submit', async event => {
     showToast(id ? 'Книга обновлена' : 'Книга добавлена');
   } catch (error) {
     showToast(error.message, 'error');
+  } finally {
+    savingBook = false;
+    submitButton.disabled = false;
   }
 });
 
 $('#author-form').addEventListener('submit', async event => {
   event.preventDefault();
+  if (savingAuthor) return;
   const id = $('#author-id').value;
+  const payload = { name: $('#author-name').value, biography: $('#biography').value };
+  savingAuthor = true;
+  const submitButton = event.target.querySelector('[type="submit"]');
+  submitButton.disabled = true;
   try {
     await api(id ? `/api/authors/${id}` : '/api/authors', {
       method: id ? 'PUT' : 'POST',
-      body: JSON.stringify({ name: $('#author-name').value, biography: $('#biography').value }),
+      body: JSON.stringify(payload),
     });
     resetAuthorForm();
-    await loadAuthors();
+    await Promise.all([loadAuthors(), loadBooks()]);
     showToast(id ? 'Автор обновлён' : 'Автор добавлен');
   } catch (error) {
     showToast(error.message, 'error');
+  } finally {
+    savingAuthor = false;
+    submitButton.disabled = false;
   }
 });
 
 elements.books.addEventListener('click', async event => {
+  if (event.target.closest('[data-retry]')) return loadBooks();
   if (event.target.closest('[data-empty-add]')) return openBookForm();
   const button = event.target.closest('button');
   if (!button) return;
@@ -271,6 +327,7 @@ elements.books.addEventListener('click', async event => {
 });
 
 $('#authors-list').addEventListener('click', async event => {
+  if (savingAuthor) return;
   const editId = Number(event.target.dataset.editAuthor);
   const deleteId = Number(event.target.dataset.deleteAuthor);
 
@@ -301,13 +358,18 @@ $('#authors-list').addEventListener('click', async event => {
 let searchTimer;
 ['#search', '#year-filter'].forEach(selector => {
   $(selector).addEventListener('input', () => {
+    invalidateBooksRequest();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => loadBooks().catch(error => showToast(error.message, 'error')), 250);
   });
 });
 
-$('#status-filter').addEventListener('change', () => loadBooks().catch(error => showToast(error.message, 'error')));
+$('#status-filter').addEventListener('change', () => {
+  clearTimeout(searchTimer);
+  loadBooks();
+});
 $('#reset-filters').addEventListener('click', () => {
+  clearTimeout(searchTimer);
   $('#search').value = '';
   $('#year-filter').value = '';
   $('#status-filter').value = '';
@@ -315,7 +377,9 @@ $('#reset-filters').addEventListener('click', () => {
 });
 $('#add-book').addEventListener('click', () => openBookForm());
 $('#catalog-authors').addEventListener('click', openAuthorsCatalog);
-$('#cancel-author-edit').addEventListener('click', resetAuthorForm);
+$('#cancel-author-edit').addEventListener('click', () => {
+  if (!savingAuthor) resetAuthorForm();
+});
 $('#refresh-report').addEventListener('click', () => loadReport(true));
 
 document.querySelectorAll('dialog .close').forEach(button => {

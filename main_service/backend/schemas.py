@@ -18,6 +18,13 @@ class BookCreate(SQLModel):
     author_ids: list[int] = Field(min_length=1, description="Идентификаторы авторов")
 
 
+class BookUpdate(BookCreate):
+    is_read: bool | None = Field(
+        default=None,
+        description="Новый статус прочтения. Если не передан, текущий статус сохраняется",
+    )
+
+
 class BookRead(SQLModel):
     id: int
     title: str

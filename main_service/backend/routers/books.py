@@ -5,7 +5,7 @@ from sqlmodel import Session, select
 
 from ..database import get_session
 from ..models import Book
-from ..schemas import BookCreate, BookRead, ReadStatusUpdate
+from ..schemas import BookCreate, BookRead, BookUpdate, ReadStatusUpdate
 from ..services import (
     clean_required_text,
     filter_books_case_insensitive,
@@ -56,12 +56,13 @@ def create_book(payload: BookCreate, session: SessionDep):
 
 
 @router.put("/{book_id}", response_model=BookRead, summary="Изменить книгу")
-def update_book(book_id: int, payload: BookCreate, session: SessionDep):
+def update_book(book_id: int, payload: BookUpdate, session: SessionDep):
     book = get_book_or_404(book_id, session)
     book.title = clean_required_text(payload.title, "Название")
     book.publication_year = payload.publication_year
     book.description = payload.description.strip()
-    book.is_read = payload.is_read
+    if payload.is_read is not None:
+        book.is_read = payload.is_read
     book.authors = resolve_authors(payload.author_ids, session)
     session.add(book)
     session.commit()
